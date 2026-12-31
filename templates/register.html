@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Register{% endblock %}
+{% block guest %}
+<form method="post" class="card" style="max-width:380px;margin:12vh auto;padding:30px">
+  <h3>Create your {{ cfg.panel_name }} account</h3>
+  {% for cat,msg in get_flashed_messages(with_categories=true) %}<div class="alert {{ cat }}">{{ msg }}</div>{% endfor %}
+  <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+  <label>Username<input name="username" required minlength="3" maxlength="32"></label>
+  <label>Password<input type="password" name="password" required minlength="8"></label>
+  <label>Confirm password<input type="password" name="confirm" required minlength="8"></label>
+  <button class="btn">Register</button> <a href="{{ url_for('login') }}">Back to sign in</a>
+</form>
+{% endblock %}

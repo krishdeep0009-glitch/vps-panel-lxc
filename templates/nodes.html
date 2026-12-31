@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+{% block title %}Nodes & Cluster Status{% endblock %}
+
+{% block head %}
+<style>
+.node-card{position:relative;overflow:hidden}
+.node-card.offline{border-color:rgba(220,38,38,.4)}
+.pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:#10b981;box-shadow:0 0 0 rgba(16,185,129,.7);animation:pulse 2s infinite;margin-right:6px}
+.pulse.red{background:#ef4444;box-shadow:none;animation:none}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.7)}70%{box-shadow:0 0 0 8px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
+.metric-row{display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px}
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="row" style="margin-bottom:14px;justify-content:space-between">
+  <div>
+    <h2 style="margin:0;font-size:18px">Cluster Nodes</h2>
+    <span class="muted"><span class="pulse"></span>Auto-updating live every 5 seconds</span>
+  </div>
+  <button class="btn ghost" onclick="refresh()"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
+</div>
+
+<!-- LIVE NODE CARDS -->
+<div class="grid wide" id="node-grid">
+  <div class="card muted"><i class="bi bi-arrow-repeat"></i> Contacting cluster nodes...</div>
+</div>
+
+<div class="grid wide" style="margin-top:18px">
+  <!-- ADD NODE FORM -->
+  <form class="card" method="post" action="{{ url_for('add_node') }}">
+    <h3><i class="bi bi-plus-circle"></i> Connect New Node</h3>
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <div class="fields">
+      <label>Node Name
+        <input name="name" placeholder="e.g. node2" required pattern="[a-z0-9\-]+" title="lowercase letters, numbers, hyphens">
+      </label>
+      <label>Host IP / Tailscale IP
+        <input name="address" placeholder="100.x.y.z or domain" required>
+      </label>
+    </div>
+    <label>Incus Trust Token (generated on the node)
+      <textarea name="token" rows="3" placeholder="Paste trust token here..." required></textarea>
+    </label>
+    <button class="btn"><i class="bi bi-link-45deg"></i> Join Node to Cluster</button>
+  </form>
+
+  <!-- REGISTERED NODES LIST -->
+  <div class="card">
+    <h3><i class="bi bi-hdd-network"></i> Remote Nodes Management</h3>
+    <div class="table">
+      <table>
+        <tr><th>Name</th><th>Address</th><th>Connected</th><th>Action</th></tr>
+        {% for n in nodes %}
+        <tr>
+          <td><b>{{ n.name }}</b></td>
+          <td><code>{{ n.address }}</code></td>
+          <td class="muted">{{ n.created[:10] if n.created else '—' }}</td>
+          <td>
+            <form method="post" class="inline" action="{{ url_for('delete_node', name=n.name) }}" data-confirm="Remove {{ n.name }} from the panel? (Containers on it won't be deleted)">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button class="btn red" title="Delete"><i class="bi bi-trash"></i></button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">No remote nodes linked yet. Only local node is active.</td></tr>
+        {% endfor %}
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const gb = bytes => (bytes / (1024 ** 3)).toFixed(1) + ' GB';
+
+function buildCard(node) {
+  const isOnline = node.online;
+  const isLocal = node.name === 'local';
+
+  return `
+  <div class="card node-card ${isOnline ? '' : 'offline'}">
+    <div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <div>
+        <h3 style="margin:0;display:inline-flex;align-items:center">
+          <span class="pulse ${isOnline ? '' : 'red'}"></span>
+          ${node.name} ${isLocal ? '<span class="muted" style="font-size:12px;margin-left:6px">(Master)</span>' : ''}
+        </h3>
+      </div>
+      <div>
+        <span class="badge ${isOnline ? 'running' : 'stopped'}">${isOnline ? 'Online' : 'Unreachable'}</span>
+        ${isOnline ? `<span class="badge" style="background:rgba(148,163,184,.14)">${node.ping} ms</span>` : ''}
+      </div>
+    </div>
+
+    ${!isOnline ? `
+      <p class="muted" style="margin:20px 0">Cannot communicate with Incus daemon on this node. Check network or restart Incus service.</p>
+    ` : `
+      <div class="row" style="gap:14px;margin-bottom:12px">
+        <span class="muted"><i class="bi bi-cpu"></i> <b>${node.cores}</b> vCPU Cores</span>
+        <span class="muted"><i class="bi bi-hdd-stack"></i> <b>${node.running}</b> / ${node.vps} VPS Running</span>
+      </div>
+
+      <!-- RAM -->
+      <div style="margin-bottom:10px">
+        <div class="metric-row">
+          <span>RAM</span>
+          <b>${gb(node.mem_used)} / ${gb(node.mem_total)} (${Math.round(node.mem_used / node.mem_total * 100 || 0)}%)</b>
+        </div>
+        <div class="bar"><span style="width:${Math.min(100, (node.mem_used / node.mem_total * 100 || 0))}%"></span></div>
+      </div>
+
+      <!-- Disk -->
+      ${node.disk_total ? `
+      <div>
+        <div class="metric-row">
+          <span>Storage Pool (default)</span>
+          <b>${gb(node.disk_used)} / ${gb(node.disk_total)} (${Math.round(node.disk_used / node.disk_total * 100 || 0)}%)</b>
+        </div>
+        <div class="bar"><span style="width:${Math.min(100, (node.disk_used / node.disk_total * 100 || 0))}%"></span></div>
+      </div>
+      ` : ''}
+    `}
+  </div>
+  `;
+}
+
+async function refresh() {
+  const grid = document.getElementById('node-grid');
+  try {
+    const res = await fetch('/api/nodes');
+    if (!res.ok) return;
+    const data = await res.json();
+    grid.innerHTML = data.map(buildCard).join('');
+  } catch (err) {
+    console.error("Failed to fetch node status:", err);
+  }
+}
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+{% endblock %}
