@@ -1,24 +1,38 @@
 # NVM Panel
 
-A web panel for managing LXC container VPS with **Incus** or **LXD**, built with Python and Flask.
+A web panel for managing LXC container VPS with **Incus** or **LXD**, built with Python and Flask, with **Cloudflare Tunnel** support.
+
+## Contents
+- [Features](#features)
+- [Screenshots](#screenshots)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Cloudflare Tunnel](#cloudflare-tunnel)
+- [Adding a Node](#adding-a-node)
+- [Usage](#usage)
+- [Configuration](#configuration)
+- [Maintenance](#maintenance)
+- [Troubleshooting](#troubleshooting)
+- [Security and Limitations](#security-and-limitations)
 
 ## Features
 
-**Users**
+**For users**
 - Dashboard with live CPU, memory, disk and network usage
 - Start, stop, restart, force stop and reinstall OS
-- Web console (terminal in the browser)
-- Snapshots and port forwarding
-- Notifications, profile and password change
+- Web console in the browser
+- Snapshots, port forwarding and console password reset
+- Notifications and profile management
 - Access only to their own VPS
 
-**Admins**
-- Create, resize, transfer, suspend, expire and delete VPS
+**For admins**
+- Create, resize, transfer, suspend, extend and delete VPS
+- Automatic suspension of expired VPS
 - User management
-- Multiple nodes with a live status page
-- Turn account registration on or off
+- Multi-node support with live node status
+- Registration on/off switch
 - Panel name, logo, accent color and animated background
-- Announcements, maintenance mode and activity logs
+- Announcements, broadcasts, maintenance mode and activity logs
 
 ## Screenshots
 
@@ -36,17 +50,18 @@ A web panel for managing LXC container VPS with **Incus** or **LXD**, built with
 
 ## Requirements
 
-- Ubuntu 24.04+ or Debian 13+
+- Ubuntu 24.04+ or Debian 13+ (amd64)
 - A VM or physical server that can run containers
-- 2 GB RAM and 20 GB disk minimum
+- At least 2 GB RAM and 20 GB disk
 - Root access
+- For permanent public access: a domain on Cloudflare
 
 ## Installation
 
 ### 1. Install packages
 ```bash
 apt update
-apt install -y git python3 python3-venv incus nftables curl
+apt install -y git python3 python3-venv incus nftables curl wget
 systemctl enable --now incus.socket incus.service
 systemctl enable incus-startup.service
 incus admin init --minimal
@@ -103,48 +118,92 @@ ssh -L 5000:127.0.0.1:5000 root@YOUR_SERVER_IP
 ```
 Open http://localhost:5000 and log in with `admin` / `admin123`.
 
-> **Change this password immediately.**
+> **Change this password before making the panel public.**
 
-## Access without a public IP
+## Cloudflare Tunnel
+
+### Install cloudflared
 ```bash
-curl -fsSL https://tailscale.com/install.sh | sh
-systemctl enable --now tailscaled
-tailscale up
-tailscale serve --bg 5000
-tailscale serve status
+wget https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+apt install -y ./cloudflared-linux-amd64.deb
 ```
 
-## Node Installation
-
-A node is an extra server that runs VPS. You don't install the panel on it.
-
-### 1. Connect both servers
-If they can't reach each other directly, install Tailscale on **both** (first three commands above).
-
-### 2. On the node
+### Quick test (no domain)
 ```bash
-apt update && apt install -y incus nftables
+cloudflared tunnel --url http://localhost:5000
+```
+The address is temporary and changes on every restart.
+
+### Permanent address
+1. In Cloudflare **Zero Trust**, open **Networks → Tunnels → Create a tunnel** and choose **Cloudflared**.
+2. Run the `cloudflared service install ...` command it shows on the panel server.
+3. Add the public hostname `panel.yourdomain.com` with service `HTTP`, URL `localhost:5000`.
+
+### Secure the panel behind the tunnel
+```bash
+cd /opt/nvm-panel
+grep -q ProxyFix nvm.py || sed -i '/^sock = Sock(app)/a from werkzeug.middleware.proxy_fix import ProxyFix\napp.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)' nvm.py
+sed -i '/^\[Service\]/a Environment=NVM_HTTPS=1' /etc/systemd/system/nvm-panel.service
+systemctl daemon-reload && systemctl restart nvm-panel
+```
+After this, log in through the `https://` address. Login over plain `http://localhost` will no longer work.
+
+## Adding a Node
+
+A node is an extra server that runs VPS. The panel is not installed on it.
+
+### 1. On the node
+```bash
+apt update && apt install -y incus nftables wget
 systemctl enable --now incus.socket incus.service
 systemctl enable incus-startup.service
 incus admin init --minimal
-incus config set core.https_address "$(tailscale ip -4):8443"
-tailscale ip -4
+incus config set core.https_address 127.0.0.1:8443
+incus info | grep certificate_fingerprint
 incus config trust add nvm-panel
 ```
-Without Tailscale, use the node's IP instead and allow port 8443 **only** from the panel server.
+Save the fingerprint and token. Keep the token private.
 
-### 3. In the panel
-Open **Nodes → Add node** and enter a name, the node's IP and the token.
+### 2. Create the node tunnel
+Install cloudflared on the node, create a **second tunnel**, and run its install command there. Add the hostname `node2.yourdomain.com` with service `TCP`, URL `localhost:8443`.
 
-The **Nodes** page shows online status, ping, CPU threads, RAM, disk and VPS count.
+### 3. On the panel server
+```bash
+cat > /etc/systemd/system/cf-node2.service <<'EOF'
+[Unit]
+Description=Cloudflare link to node2
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/cloudflared access tcp --hostname node2.yourdomain.com --url 127.0.0.1:18443
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now cf-node2
+incus remote add node2 https://127.0.0.1:18443 --token PASTE_TOKEN
+```
+If asked to confirm a fingerprint, check that it matches the node's.
+
+### 4. Register it in the panel
+For Cloudflare nodes, use this instead of the **Add node** form:
+```bash
+cd /opt/nvm-panel
+./venv/bin/python -c "import sqlite3; c=sqlite3.connect('data/nvm.db'); c.execute(\"INSERT INTO nodes VALUES('node2','node2.yourdomain.com',datetime('now'))\"); c.commit()"
+```
+Open **Nodes** to see live status. For each extra node, use a new name, hostname, service file and local port.
 
 ## Usage
 
 | Task | Where |
 |---|---|
 | Create a user | User Management |
-| Create a VPS | Admin Dashboard |
+| Create a VPS | Admin Dashboard (choose node, OS and size) |
 | Open a terminal | VPS → Console (`root` and the shown password) |
+| Check nodes | Administration → Nodes |
 | Enable registration | Settings → Registration |
 | Change branding | Settings → Branding |
 
@@ -152,19 +211,19 @@ The **Nodes** page shows online status, ping, CPU threads, RAM, disk and VPS cou
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `NVM_PORT` | `5000` | Panel port (also change `-b` in the service) |
+| `NVM_PORT` | `5000` | Panel port (also change `-b` and the tunnel URL) |
 | `NVM_LXC` | auto | Path to `incus` or `lxc` |
 | `NVM_DATA` | `./data` | Database and keys |
-| `NVM_HTTPS` | off | Set to `1` when served over HTTPS |
+| `NVM_HTTPS` | off | Set to `1` for HTTPS access |
 
 ## Maintenance
 ```bash
-systemctl restart nvm-panel
-journalctl -u nvm-panel -f
-cd /opt/nvm-panel && git pull && systemctl restart nvm-panel
+systemctl restart nvm-panel          # restart
+journalctl -u nvm-panel -f           # panel logs
+journalctl -u cloudflared -f         # tunnel logs
 tar czf /root/nvm-backup.tar.gz -C /opt/nvm-panel data
 ```
-Keep backups private. They contain encryption keys, and they don't include VPS disks.
+Backups contain encryption keys, so keep them private. They don't include VPS disks.
 
 ## Troubleshooting
 
@@ -173,30 +232,19 @@ Keep backups private. They contain encryption keys, and they don't include VPS d
 | `No module named ...` | Use `./venv/bin/python` |
 | `No root device could be found` | `incus profile device add default root disk path=/ pool=default` |
 | `CHECKSUM` iptables error | Install `nftables`, restart Incus, initialize again |
-| No internet inside VPS (Docker host) | See below |
-| Node offline | On the node: `systemctl restart incus` |
+| Tunnel shows 502 | Check `systemctl status nvm-panel` |
+| Node offline | Check `systemctl status cf-node2` and `incus list node2:` |
+| No internet in VPS (Docker host) | Run the commands below (repeat after reboot) |
 
-Docker firewall fix (repeat after reboot):
 ```bash
 iptables -I DOCKER-USER -i incusbr0 -j ACCEPT
 iptables -I DOCKER-USER -o incusbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 ```
 
-## Project Structure
-```
-nvm-panel/
-├── nvm.py
-├── nodes.py
-├── upgrade.py
-├── requirements.txt
-├── README.md
-├── docs/screenshots/
-└── templates/
-```
-
 ## Security and Limitations
-- The panel runs as root, so protect it with HTTPS or a private network.
-- Containers share the host kernel. Keep servers updated.
+- The panel runs as root. Use a strong admin password.
+- Containers share the host kernel, so keep servers updated.
 - Use ZFS or Btrfs storage to enforce disk limits.
-- Admin Dashboard host stats cover only the panel server. Use Nodes for the others.
-- Test every feature before offering VPS to other people.
+- VPS port forwards are **not publicly reachable** through these tunnel settings.
+- Admin Dashboard host stats cover only the panel server.
+- Test every feature before offering VPS to others.
